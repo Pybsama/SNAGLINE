@@ -65,6 +65,7 @@ their mu0/sigma0 reference instead of replacing them.
 from __future__ import annotations
 
 import math
+import sys
 from collections.abc import Iterator
 from dataclasses import dataclass
 
@@ -106,10 +107,15 @@ def observed_error_rate(profile: BaselineProfile) -> float:
     return max(pooled, rates[rank - 1])
 
 
+def _validate_probability(p: float) -> None:
+    # The range check rejects NaN and infinities without converting huge ints.
+    if isinstance(p, bool) or not isinstance(p, (int, float)) or not 0.0 <= p <= 1.0:
+        raise ValueError("p must be a finite probability between 0 and 1")
+
+
 def binomial_tail(n: int, k: int, p: float) -> float:
     """Return P(Bin(n, p) >= k) using masses relative to the mode."""
-    if not math.isfinite(p):
-        raise ValueError("p must be finite")
+    _validate_probability(p)
     if k <= 0:
         return 1.0
     if k > n or p <= 0.0:
@@ -129,25 +135,27 @@ def binomial_tail(n: int, k: int, p: float) -> float:
 
 
 def _relative_masses(n: int, p: float) -> Iterator[tuple[int, float]]:
-    """Walk away from the binomial mode, scaling its mass to one.
+    """Walk away from the binomial mode in both directions.
 
     Starting at X=0 can underflow before reaching the bulk of the mass.
-    Starting at the mode keeps both walks nonincreasing, so once a term
-    underflows, all remaining terms on that side are negligible too.
+    A power-of-two scale cancels in the final ratio. It leaves room to
+    stop before subnormal masses can round back to themselves, while
+    still retaining tails down to the smallest representable probability.
     """
     q = 1.0 - p
     mode = int((n + 1) * p)
-    yield mode, 1.0
-    mass = 1.0
+    scale = math.ldexp(1.0, sys.float_info.max_exp // 2)
+    yield mode, scale
+    mass = scale
     for i in range(mode - 1, -1, -1):
         mass *= (i + 1) / (n - i) * q / p
-        if mass == 0.0:
+        if mass < sys.float_info.min:
             break
         yield i, mass
-    mass = 1.0
+    mass = scale
     for i in range(mode + 1, n + 1):
         mass *= (n - i + 1) / i * p / q
-        if mass == 0.0:
+        if mass < sys.float_info.min:
             break
         yield i, mass
 
@@ -158,6 +166,7 @@ def run_probability(n: int, k: int, p: float) -> float:
     Dynamic program over the trailing failure-run length; construction-time
     cost only, never on the ingest path.
     """
+    _validate_probability(p)
     if k <= 0:
         return 1.0
     if k > n:
